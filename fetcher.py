@@ -7,7 +7,7 @@ import requests
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
 from config import (
-    SBIR_API_BASE, AGENCIES, DOMAINS,
+    SBIR_API_BASE, DOMAINS,
     REQUEST_DELAY, LOOKBACK_YEARS, BATCH_SIZE
 )
 from db import get_or_create_company, insert_award, get_last_run_date, log_run
@@ -126,7 +126,7 @@ def _normalize_award(raw, company_id):
 
 def run_full_pull(conn):
     """
-    Pull all SBIR awards for configured domains × agencies.
+    Pull all SBIR awards for configured domain keywords (no agency filter).
     Uses last run date if available, else LOOKBACK_YEARS.
     """
     last_run = get_last_run_date(conn, "sbir")
@@ -158,21 +158,18 @@ def run_full_pull(conn):
     total_new = 0
     seen_this_run = set()
 
-    combos = [(kw, ag) for kw in keywords for ag in AGENCIES]
-
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
         TaskProgressColumn(),
     ) as progress:
-        task = progress.add_task("Fetching SBIR awards…", total=len(combos))
+        task = progress.add_task("Fetching SBIR awards…", total=len(keywords))
 
-        for keyword, agency in combos:
-            progress.update(task, description=f"[cyan]{keyword}[/] / {agency}")
+        for keyword in keywords:
+            progress.update(task, description=f"[cyan]{keyword}[/]")
             raw_awards = fetch_sbir_awards(
                 keyword=keyword,
-                agency=agency,
                 date_from=date_from,
                 date_to=date_to,
             )
