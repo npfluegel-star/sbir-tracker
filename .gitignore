@@ -1,0 +1,7 @@
+.env
+data/tracker.db
+logs/
+__pycache__/
+*.pyc
+.DS_Store
+test_api.py
