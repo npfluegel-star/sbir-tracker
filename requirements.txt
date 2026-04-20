@@ -4,3 +4,4 @@ rapidfuzz
 rich
 python-dotenv
 schedule
+python-dateutil
