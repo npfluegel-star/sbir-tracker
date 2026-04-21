@@ -25,6 +25,8 @@ _RETRY_STATUSES = {429, 503}
 _RETRY_WAIT = 30
 _MAX_RETRIES = 3
 _PAGE_LIMIT = 100
+_MAX_RECORDS_PER_RUN = 500
+_WINDOW_DAYS = 7
 
 _AWARD_FIELDS = [
     "Award ID",
@@ -156,8 +158,11 @@ def run_full_pull(conn):
     Pull all SBIR awards for configured domain keywords (no agency filter).
     Uses last run date if available, else LOOKBACK_YEARS.
     """
-    last_run = get_last_run_date(conn, "sbir")
     today = date.today()
+    date_from = (today - timedelta(days=_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    date_to = today.strftime("%Y-%m-%d")
+
+    last_run = get_last_run_date(conn, "sbir")
     if last_run:
         last_dt = date.fromisoformat(last_run)
         if last_dt >= today:
@@ -171,11 +176,8 @@ def run_full_pull(conn):
                 print("Already ran today with data. Skipping fetch.")
                 return 0, 0
             # Last run today had 0 records (e.g. network failure) — allow retry
-        date_from = (last_dt + timedelta(days=1)).strftime("%Y-%m-%d")
-    else:
-        date_from = _date_from_lookback()
 
-    date_to = today.strftime("%Y-%m-%d")
+    print(f"Fetching awards from {date_from} to {date_to}")
 
     # Build keyword list — all unique keywords across all domains
     keywords = list({kw for kws in DOMAINS.values() for kw in kws})
@@ -183,6 +185,7 @@ def run_full_pull(conn):
     total_fetched = 0
     total_new = 0
     seen_this_run = set()
+    cap_hit = False
 
     with Progress(
         SpinnerColumn(),
@@ -193,12 +196,22 @@ def run_full_pull(conn):
         task = progress.add_task("Fetching SBIR awards…", total=len(keywords))
 
         for keyword in keywords:
+            if cap_hit:
+                break
             progress.update(task, description=f"[cyan]{keyword}[/]")
             raw_awards = fetch_sbir_awards(
                 keyword=keyword,
                 date_from=date_from,
                 date_to=date_to,
             )
+            if total_fetched + len(raw_awards) >= _MAX_RECORDS_PER_RUN:
+                budget = _MAX_RECORDS_PER_RUN - total_fetched
+                raw_awards = raw_awards[:budget]
+                cap_hit = True
+                logger.warning(
+                    "Record cap of %d hit after keyword '%s' — stopping fetch early",
+                    _MAX_RECORDS_PER_RUN, keyword,
+                )
             total_fetched += len(raw_awards)
 
             for raw in raw_awards:
