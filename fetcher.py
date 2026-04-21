@@ -1,13 +1,12 @@
 import time
 import logging
 from datetime import date, timedelta
-from dateutil.relativedelta import relativedelta
 
 import requests
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
 from config import (
-    SBIR_API_BASE, DOMAINS,
+    USASPENDING_API_BASE, DOMAINS,
     REQUEST_DELAY, LOOKBACK_YEARS, BATCH_SIZE
 )
 from db import get_or_create_company, insert_award, get_last_run_date, log_run
@@ -18,109 +17,137 @@ logger = logging.getLogger(__name__)
 def _date_from_lookback():
     """Return ISO date string LOOKBACK_YEARS ago from today."""
     d = date.today() - timedelta(days=365 * LOOKBACK_YEARS)
-    return d.strftime("%m/%d/%Y")
+    return d.strftime("%Y-%m-%d")
 
 
-def _iso_to_api(iso_date):
-    """Convert YYYY-MM-DD → MM/DD/YYYY for the SBIR API."""
-    y, m, d = iso_date.split("-")
-    return f"{m}/{d}/{y}"
-
-
-_HEADERS = {"User-Agent": "SBIR-research-pipeline/1.0"}
+_HEADERS = {"Content-Type": "application/json", "User-Agent": "SBIR-research-pipeline/1.0"}
 _RETRY_STATUSES = {429, 503}
 _RETRY_WAIT = 30
 _MAX_RETRIES = 3
+_PAGE_LIMIT = 100
+
+_AWARD_FIELDS = [
+    "Award ID",
+    "Recipient Name",
+    "Recipient Location State Code",
+    "Award Amount",
+    "Awarding Agency",
+    "Start Date",
+    "Description",
+]
+
+# USASpending award_type_codes: "02" = SBIR Phase I, "03" = SBIR Phase II
+_PHASE_CODES = [("02", "I"), ("03", "II")]
 
 
-def _get_with_retry(url, params):
-    """GET with retry on 429/503; returns Response or None on failure."""
+def _post_with_retry(url, payload):
+    """POST with retry on 429/503; returns Response or None on failure."""
     for attempt in range(_MAX_RETRIES):
-        resp = requests.get(url, params=params, headers=_HEADERS, timeout=15)
+        resp = requests.post(url, json=payload, headers=_HEADERS, timeout=30)
         if resp.status_code == 200:
             return resp
         if resp.status_code in _RETRY_STATUSES:
-            logger.warning("SBIR API %s (attempt %d/%d) — waiting %ds", resp.status_code, attempt + 1, _MAX_RETRIES, _RETRY_WAIT)
+            logger.warning(
+                "USASpending API %s (attempt %d/%d) — waiting %ds",
+                resp.status_code, attempt + 1, _MAX_RETRIES, _RETRY_WAIT,
+            )
             time.sleep(_RETRY_WAIT)
         else:
-            logger.warning("SBIR API non-200 status %s for %s — skipping", resp.status_code, url)
+            logger.warning("USASpending API non-200 status %s — skipping", resp.status_code)
             return None
-    logger.warning("SBIR API still failing after %d retries — skipping", _MAX_RETRIES)
+    logger.warning("USASpending API still failing after %d retries — skipping", _MAX_RETRIES)
     return None
 
 
-def fetch_sbir_awards(keyword, agency=None, date_from=None, date_to=None, rows=25):
+def fetch_sbir_awards(keyword, date_from=None, date_to=None):
     """
-    Fetch all pages of SBIR awards matching keyword.
-    Returns list of raw award dicts.
+    Fetch all pages of SBIR Phase I and II awards matching keyword from USASpending.
+    Returns list of raw award dicts with '_phase' injected.
     """
-    params = {
-        "keyword": keyword,
-        "rows": rows,
-        "start": 0,
-    }
-    if agency:
-        params["agency"] = agency
-    if date_from:
-        params["dateFrom"] = date_from
-    if date_to:
-        params["dateTo"] = date_to
+    time_period = []
+    if date_from or date_to:
+        period = {}
+        if date_from:
+            period["start_date"] = date_from
+        if date_to:
+            period["end_date"] = date_to
+        time_period = [period]
 
+    url = f"{USASPENDING_API_BASE}/search/spending_by_award/"
     results = []
-    url = f"{SBIR_API_BASE}/awards"
 
-    while True:
-        try:
-            resp = _get_with_retry(url, params)
-            if resp is None:
+    for type_code, phase in _PHASE_CODES:
+        filters = {"award_type_codes": [type_code], "keywords": [keyword]}
+        if time_period:
+            filters["time_period"] = time_period
+
+        page = 1
+        while True:
+            payload = {
+                "filters": filters,
+                "fields": _AWARD_FIELDS,
+                "page": page,
+                "limit": _PAGE_LIMIT,
+                "sort": "Award Amount",
+                "order": "desc",
+            }
+            try:
+                resp = _post_with_retry(url, payload)
+                if resp is None:
+                    break
+                data = resp.json()
+            except Exception as exc:
+                logger.warning(
+                    "USASpending API error (keyword=%s phase=%s page=%d): %s",
+                    keyword, phase, page, exc,
+                )
                 break
-            data = resp.json()
-        except Exception as exc:
-            logger.warning("SBIR API error (keyword=%s offset=%s): %s", keyword, params["start"], exc)
-            break
 
-        if not data:
-            break
+            batch = data.get("results", [])
+            if not batch:
+                break
 
-        results.extend(data)
+            for record in batch:
+                record["_phase"] = phase
+            results.extend(batch)
 
-        if len(data) < rows:
-            break  # last page
+            if not data.get("page_metadata", {}).get("hasNext", False):
+                break
 
-        params["start"] += rows
-        time.sleep(REQUEST_DELAY)
+            page += 1
+            time.sleep(REQUEST_DELAY)
 
     return results
 
 
-def _normalize_award(raw, company_id):
-    """Map SBIR API fields → our awards schema."""
-    agency = raw.get("agency", "") or ""
-    contract = raw.get("contract", "") or ""
-    award_id = f"{agency.upper()}-{contract}".strip("-")
-    if not award_id or award_id == "-":
-        award_id = f"{agency.upper()}-{raw.get('firm','')[:20]}-{raw.get('award_year','')}"
+def _fiscal_year_from_date(date_str):
+    """Derive US federal fiscal year (Oct–Sep) from a YYYY-MM-DD string."""
+    if not date_str:
+        return None
+    try:
+        d = date.fromisoformat(str(date_str)[:10])
+        return d.year + 1 if d.month >= 10 else d.year
+    except ValueError:
+        return None
 
-    # Phase parsing — field varies across records
-    phase_raw = str(raw.get("phase", "") or "")
-    if "II" in phase_raw.upper():
-        phase = "II"
-    elif "I" in phase_raw.upper():
-        phase = "I"
-    else:
-        phase = phase_raw or None
+
+def _normalize_award(raw, company_id):
+    """Map USASpending API fields → our awards schema."""
+    award_id = raw.get("Award ID", "") or ""
+    agency = raw.get("Awarding Agency", "") or ""
+    start_date = raw.get("Start Date", "") or ""
 
     return {
         "award_id":    award_id,
         "company_id":  company_id,
         "agency":      agency,
-        "program":     raw.get("program", "SBIR"),
-        "phase":       phase,
-        "amount":      raw.get("award_amount"),
-        "fiscal_year": raw.get("award_year"),
-        "abstract":    raw.get("abstract", ""),
-        "date_awarded": raw.get("proposal_award_date", ""),
-        "topic":       raw.get("research_area_keywords", ""),
+        "program":     "SBIR",
+        "phase":       raw.get("_phase"),
+        "amount":      raw.get("Award Amount"),
+        "fiscal_year": _fiscal_year_from_date(start_date),
+        "abstract":    raw.get("Description", "") or "",
+        "date_awarded": start_date,
+        "topic":       None,
     }
 
 
@@ -134,7 +161,6 @@ def run_full_pull(conn):
     if last_run:
         last_dt = date.fromisoformat(last_run)
         if last_dt >= today:
-            # Already ran today with actual data — nothing new to fetch
             cur = conn.cursor()
             cur.execute(
                 "SELECT records_fetched FROM runs WHERE source='sbir' AND run_date=? ORDER BY run_id DESC LIMIT 1",
@@ -145,11 +171,11 @@ def run_full_pull(conn):
                 print("Already ran today with data. Skipping fetch.")
                 return 0, 0
             # Last run today had 0 records (e.g. network failure) — allow retry
-        date_from = (last_dt + timedelta(days=1)).strftime("%m/%d/%Y")
+        date_from = (last_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     else:
         date_from = _date_from_lookback()
 
-    date_to = today.strftime("%m/%d/%Y")
+    date_to = today.strftime("%Y-%m-%d")
 
     # Build keyword list — all unique keywords across all domains
     keywords = list({kw for kws in DOMAINS.values() for kw in kws})
@@ -176,14 +202,14 @@ def run_full_pull(conn):
             total_fetched += len(raw_awards)
 
             for raw in raw_awards:
-                firm_name = raw.get("firm", "Unknown")
-                state = raw.get("state", "")
+                firm_name = raw.get("Recipient Name", "Unknown") or "Unknown"
+                state = raw.get("Recipient Location State Code", "") or ""
                 company_id = get_or_create_company(conn, firm_name, state)
 
                 award_dict = _normalize_award(raw, company_id)
                 aid = award_dict["award_id"]
 
-                if aid in seen_this_run:
+                if not aid or aid in seen_this_run:
                     continue
                 seen_this_run.add(aid)
 

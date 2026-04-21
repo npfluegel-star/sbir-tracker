@@ -23,7 +23,7 @@ DOMAINS = {
 
 AGENCIES = ["HHS", "NSF", "DOD", "DOE", "NASA"]
 
-SBIR_API_BASE = "https://api.www.sbir.gov/public/api"
+USASPENDING_API_BASE = "https://api.usaspending.gov/api/v2"
 NIH_API_BASE = "https://api.reporter.nih.gov/v2"
 
 DB_PATH = "data/tracker.db"
