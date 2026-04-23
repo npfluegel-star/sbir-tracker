@@ -177,6 +177,84 @@ def update_award_enrichment(conn, award_id, enrichment_dict):
     conn.commit()
 
 
+def get_awards_for_export(conn, domain=None):
+    """All awards joined with company info; optional domain filter."""
+    params = []
+    domain_clause = ""
+    if domain:
+        domain_clause = "AND (a.tech_domain = ? OR c.domain_tag = ?)"
+        params.extend([domain, domain])
+
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT
+            c.company_id,
+            c.name        AS company,
+            c.state,
+            c.domain_tag,
+            a.award_id,
+            a.agency,
+            a.program,
+            a.phase,
+            a.amount,
+            a.fiscal_year,
+            a.date_awarded,
+            a.tech_domain,
+            a.core_tech,
+            a.dev_stage,
+            a.summary,
+            a.key_terms,
+            a.abstract
+        FROM awards a
+        JOIN companies c ON c.company_id = a.company_id
+        WHERE 1=1 {domain_clause}
+        ORDER BY a.date_awarded DESC
+        """,
+        params,
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
+def get_companies_for_export(conn, domain=None):
+    """Companies with award totals and per-signal-type flags; optional domain filter."""
+    params = []
+    domain_clause = ""
+    if domain:
+        domain_clause = "AND (a.tech_domain = ? OR c.domain_tag = ?)"
+        params.extend([domain, domain])
+
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT
+            c.company_id,
+            c.name,
+            c.state,
+            c.domain_tag,
+            c.website,
+            c.first_seen,
+            COUNT(DISTINCT a.award_id)                                          AS award_count,
+            COALESCE(SUM(a.amount), 0)                                          AS total_amount,
+            MAX(a.date_awarded)                                                 AS most_recent_award,
+            MAX(CASE WHEN s.signal_type = 'phase_upgrade'  THEN 1 ELSE 0 END)  AS phase_upgrade,
+            MAX(CASE WHEN s.signal_type = 'high_value'     THEN 1 ELSE 0 END)  AS high_value,
+            MAX(CASE WHEN s.signal_type = 'multi_award'    THEN 1 ELSE 0 END)  AS multi_award,
+            MAX(CASE WHEN s.signal_type = 'recent_active'  THEN 1 ELSE 0 END)  AS recent_active,
+            COUNT(DISTINCT s.signal_id)                                         AS signal_count,
+            MAX(a.summary)                                                      AS ai_summary
+        FROM companies c
+        LEFT JOIN awards a  ON a.company_id = c.company_id
+        LEFT JOIN signals s ON s.company_id = c.company_id
+        WHERE 1=1 {domain_clause}
+        GROUP BY c.company_id
+        ORDER BY signal_count DESC, most_recent_award DESC
+        """,
+        params,
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
 def log_run(conn, source, fetched, new, status):
     today = date.today().isoformat()
     cur = conn.cursor()

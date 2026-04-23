@@ -13,6 +13,7 @@ from config import DB_PATH, LOG_PATH, DOMAINS
 from fetcher import run_full_pull
 from enricher import run_enrichment
 from signals import detect_signals, get_top_companies
+from db import get_awards_for_export, get_companies_for_export
 
 # ---------------------------------------------------------------------------
 # Logging setup
@@ -93,22 +94,43 @@ def cmd_show(args):
 
 
 def cmd_export(args):
+    domain = getattr(args, "domain", None)
     conn = dbmod.init_db(DB_PATH)
-    companies = get_top_companies(conn, limit=1000)
+    awards = get_awards_for_export(conn, domain=domain)
+    companies = get_companies_for_export(conn, domain=domain)
     conn.close()
 
-    filename = f"data/export_{date.today().strftime('%Y%m%d')}.csv"
     os.makedirs("data", exist_ok=True)
-    fieldnames = [
-        "company_id", "name", "state", "domain_tag", "award_count",
-        "total_amount", "signal_count", "first_seen", "most_recent_award", "summary"
+    stamp = date.today().strftime("%Y%m%d")
+    suffix = f"_{domain}" if domain else ""
+
+    awards_file = f"data/awards{suffix}_{stamp}.csv"
+    award_fields = [
+        "company", "state", "domain_tag",
+        "award_id", "agency", "program", "phase",
+        "amount", "fiscal_year", "date_awarded",
+        "tech_domain", "core_tech", "dev_stage",
+        "summary", "key_terms", "abstract",
     ]
-    with open(filename, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+    with open(awards_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=award_fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(awards)
+
+    companies_file = f"data/companies{suffix}_{stamp}.csv"
+    company_fields = [
+        "name", "state", "domain_tag", "website",
+        "award_count", "total_amount", "most_recent_award", "first_seen",
+        "phase_upgrade", "high_value", "multi_award", "recent_active",
+        "signal_count", "ai_summary",
+    ]
+    with open(companies_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=company_fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(companies)
 
-    console.print(f"[green]Exported {len(companies)} companies to {filename}[/green]")
+    console.print(f"[green]awards   → {awards_file} ({len(awards)} rows)[/green]")
+    console.print(f"[green]companies → {companies_file} ({len(companies)} rows)[/green]")
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +156,13 @@ def main():
         help="Filter by tech domain",
     )
 
-    sub.add_parser("export", help="Export companies to CSV")
+    export_p = sub.add_parser("export", help="Export awards and companies to CSV")
+    export_p.add_argument(
+        "--domain",
+        choices=list(DOMAINS.keys()),
+        default=None,
+        help="Filter export to one tech domain",
+    )
 
     args = parser.parse_args()
 
