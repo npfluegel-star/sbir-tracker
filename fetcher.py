@@ -38,8 +38,9 @@ _AWARD_FIELDS = [
     "Description",
 ]
 
-# USASpending award_type_codes: "02" = SBIR Phase I, "03" = SBIR Phase II
-_PHASE_CODES = [("02", "I"), ("03", "II")]
+# USASpending requires type codes from one group per request
+_SBIR_CONTRACT_CODES = ["A", "B", "C", "D"]   # DOD/NASA SBIR contracts
+_SBIR_GRANT_CODES = ["04"]                      # NIH/NSF SBIR project grants
 
 
 def _post_with_retry(url, payload):
@@ -61,10 +62,60 @@ def _post_with_retry(url, payload):
     return None
 
 
+def _fetch_pages(type_codes, keyword, time_period):
+    """Paginate one award-type group from USASpending; post-filter to SBIR/STTR."""
+    filters = {"award_type_codes": type_codes, "keywords": [keyword]}
+    if time_period:
+        filters["time_period"] = time_period
+
+    url = f"{USASPENDING_API_BASE}/search/spending_by_award/"
+    results = []
+    page = 1
+
+    while True:
+        payload = {
+            "filters": filters,
+            "fields": _AWARD_FIELDS,
+            "page": page,
+            "limit": _PAGE_LIMIT,
+            "sort": "Award Amount",
+            "order": "desc",
+        }
+        try:
+            resp = _post_with_retry(url, payload)
+            if resp is None:
+                break
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("USASpending API error (codes=%s keyword=%s page=%d): %s", type_codes, keyword, page, exc)
+            break
+
+        batch = data.get("results", [])
+        if not batch:
+            break
+
+        # Domain keywords alone return non-SBIR awards; keep only genuine SBIR/STTR
+        results.extend(
+            r for r in batch
+            if "SBIR" in (r.get("Description") or "").upper()
+            or "STTR" in (r.get("Description") or "").upper()
+        )
+
+        if not data.get("page_metadata", {}).get("hasNext", False):
+            break
+
+        page += 1
+        time.sleep(REQUEST_DELAY)
+
+    return results
+
+
 def fetch_sbir_awards(keyword, date_from=None, date_to=None):
     """
-    Fetch all pages of SBIR Phase I and II awards matching keyword from USASpending.
-    Returns list of raw award dicts with '_phase' injected.
+    Fetch SBIR/STTR awards matching keyword from USASpending.
+    Makes separate calls for contracts (A-D) and project grants (04) because
+    the API rejects mixing type-code groups. Post-filters to SBIR/STTR records.
+    Returns list of raw award dicts.
     """
     time_period = []
     if date_from or date_to:
@@ -75,50 +126,8 @@ def fetch_sbir_awards(keyword, date_from=None, date_to=None):
             period["end_date"] = date_to
         time_period = [period]
 
-    url = f"{USASPENDING_API_BASE}/search/spending_by_award/"
-    results = []
-
-    for type_code, phase in _PHASE_CODES:
-        filters = {"award_type_codes": [type_code], "keywords": [keyword]}
-        if time_period:
-            filters["time_period"] = time_period
-
-        page = 1
-        while True:
-            payload = {
-                "filters": filters,
-                "fields": _AWARD_FIELDS,
-                "page": page,
-                "limit": _PAGE_LIMIT,
-                "sort": "Award Amount",
-                "order": "desc",
-            }
-            try:
-                resp = _post_with_retry(url, payload)
-                if resp is None:
-                    break
-                data = resp.json()
-            except Exception as exc:
-                logger.warning(
-                    "USASpending API error (keyword=%s phase=%s page=%d): %s",
-                    keyword, phase, page, exc,
-                )
-                break
-
-            batch = data.get("results", [])
-            if not batch:
-                break
-
-            for record in batch:
-                record["_phase"] = phase
-            results.extend(batch)
-
-            if not data.get("page_metadata", {}).get("hasNext", False):
-                break
-
-            page += 1
-            time.sleep(REQUEST_DELAY)
-
+    results = _fetch_pages(_SBIR_CONTRACT_CODES, keyword, time_period)
+    results += _fetch_pages(_SBIR_GRANT_CODES, keyword, time_period)
     return results
 
 
@@ -138,13 +147,21 @@ def _normalize_award(raw, company_id):
     award_id = raw.get("Award ID", "") or ""
     agency = raw.get("Awarding Agency", "") or ""
     start_date = raw.get("Start Date", "") or ""
+    desc = (raw.get("Description") or "").upper()
+
+    if "PHASE II" in desc:
+        phase = "II"
+    elif "PHASE I" in desc:
+        phase = "I"
+    else:
+        phase = None
 
     return {
         "award_id":    award_id,
         "company_id":  company_id,
         "agency":      agency,
         "program":     "SBIR",
-        "phase":       raw.get("_phase"),
+        "phase":       phase,
         "amount":      raw.get("Award Amount"),
         "fiscal_year": _fiscal_year_from_date(start_date),
         "abstract":    raw.get("Description", "") or "",
